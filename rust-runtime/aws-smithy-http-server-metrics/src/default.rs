@@ -15,7 +15,7 @@ use metrique::unit::Byte;
 use metrique::unit_of_work::metrics;
 use metrique_util::MetricsPool;
 
-use aws_smithy_http_server::metrics::{Fault, RequestMetrics};
+use aws_smithy_http_server::metrics::{Fault, OutcomeSource, RequestMetrics};
 
 /// The default metrics entry published by [`MetricsLayer`](crate::MetricsLayer) for each request.
 ///
@@ -118,6 +118,12 @@ pub(crate) struct DefaultMetrics {
     pub(crate) client_error: Option<bool>,
     /// Whether the request failed because of the server.
     pub(crate) server_error: Option<bool>,
+    /// Whether the request failed because of the client, with an error that wasn't the
+    /// operation's modeled result.
+    pub(crate) internal_client_error: Option<bool>,
+    /// Whether the request failed because of the server, with an error that wasn't the
+    /// operation's modeled result.
+    pub(crate) internal_server_error: Option<bool>,
     /// Time from when the request reached the service until its response was fully sent.
     pub(crate) total_time: Option<Duration>,
     /// `total_time`, minus the time spent waiting for the request body and sending the response.
@@ -145,6 +151,13 @@ impl DefaultMetrics {
                 .result
                 .as_ref()
                 .err()
+                .map(|error| error.fault.clone())
+        });
+        // Like `fault`, but `Some(None)` unless the outcome's source is internal.
+        let internal_fault = metrics.outcome().map(|outcome| {
+            let error = outcome.result.as_ref().err();
+            error
+                .filter(|_| outcome.source == OutcomeSource::Internal)
                 .map(|error| error.fault.clone())
         });
         let total_time = metrics
@@ -187,6 +200,14 @@ impl DefaultMetrics {
                 .as_ref()
                 .filter(|_| !config.disable_server_error)
                 .map(|fault| *fault == Some(Fault::Server)),
+            internal_client_error: internal_fault
+                .as_ref()
+                .filter(|_| !config.disable_internal_client_error)
+                .map(|fault| *fault == Some(Fault::Client)),
+            internal_server_error: internal_fault
+                .as_ref()
+                .filter(|_| !config.disable_internal_server_error)
+                .map(|fault| *fault == Some(Fault::Server)),
             total_time: (!config.disable_total_time).then_some(total_time),
             processing_time: (!config.disable_processing_time).then_some(processing_time),
             success_processing_time: (!config.disable_success_processing_time
@@ -214,6 +235,8 @@ pub(crate) struct DefaultMetricsConfig {
     pub(crate) disable_success: bool,
     pub(crate) disable_client_error: bool,
     pub(crate) disable_server_error: bool,
+    pub(crate) disable_internal_client_error: bool,
+    pub(crate) disable_internal_server_error: bool,
     pub(crate) disable_total_time: bool,
     pub(crate) disable_processing_time: bool,
     pub(crate) disable_success_processing_time: bool,
