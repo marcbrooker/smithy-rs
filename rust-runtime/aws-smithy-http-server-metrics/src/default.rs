@@ -11,6 +11,7 @@
 use std::fmt::Debug;
 use std::time::Duration;
 
+use metrique::unit::Byte;
 use metrique::unit_of_work::metrics;
 use metrique_util::MetricsPool;
 
@@ -121,6 +122,12 @@ pub(crate) struct DefaultMetrics {
     pub(crate) total_time: Option<Duration>,
     /// `total_time`, minus the time spent waiting for the request body and sending the response.
     pub(crate) processing_time: Option<Duration>,
+    /// Bytes of request body data the service read.
+    #[metrics(unit = Byte)]
+    pub(crate) request_content_length: Option<u64>,
+    /// Bytes of response body data the service sent.
+    #[metrics(unit = Byte)]
+    pub(crate) response_content_length: Option<u64>,
 }
 
 impl DefaultMetrics {
@@ -181,6 +188,11 @@ impl DefaultMetrics {
                     .saturating_sub(metrics.request_read_duration())
                     .saturating_sub(metrics.response_send_duration().unwrap_or_default())
             }),
+            request_content_length: (!config.disable_request_content_length)
+                .then(|| metrics.request_content_length()),
+            response_content_length: metrics
+                .response_content_length()
+                .filter(|_| !config.disable_response_content_length),
         }
     }
 }
@@ -200,4 +212,6 @@ pub(crate) struct DefaultMetricsConfig {
     pub(crate) disable_server_error: bool,
     pub(crate) disable_total_time: bool,
     pub(crate) disable_processing_time: bool,
+    pub(crate) disable_request_content_length: bool,
+    pub(crate) disable_response_content_length: bool,
 }

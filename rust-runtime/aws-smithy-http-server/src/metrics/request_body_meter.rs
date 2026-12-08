@@ -9,32 +9,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Buf;
+use http_body::Frame;
+
 use super::state::{now, MetricsState};
 
-/// Measures the time a request body's reads spend waiting for data, for the request's standard
-/// metrics.
+/// Measures the reads of a request body, for the request's standard metrics: the time they spend
+/// waiting for data, and the number of data bytes they return.
 ///
 /// A wait starts when a read of the body returns [`Poll::Pending`], and ends when a later read
-/// returns [`Poll::Ready`]. Waits are accumulated locally, and added to the request's metrics once:
-/// when the body ends, or when the timer is dropped. A wait still in progress then counts until
-/// that point.
-pub(crate) struct ReadTimer {
+/// returns [`Poll::Ready`]. Waits and bytes are accumulated locally, and added to the request's
+/// metrics once: when the body ends, or when the meter is dropped. A wait still in progress then
+/// counts until that point.
+pub(crate) struct RequestBodyMeter {
     state: MetricsState,
     waiting: Duration,
     pending_since: Option<Instant>,
+    bytes: u64,
 }
 
-impl ReadTimer {
+impl RequestBodyMeter {
     pub(crate) fn new(state: MetricsState) -> Self {
         Self {
             state,
             waiting: Duration::ZERO,
             pending_since: None,
+            bytes: 0,
         }
     }
 
     /// Accounts for a read of the body that returned `poll`.
-    pub(crate) fn observe<T>(&mut self, poll: &Poll<Option<T>>) {
+    pub(crate) fn observe<D: Buf, E>(&mut self, poll: &Poll<Option<Result<Frame<D>, E>>>) {
         match poll {
             Poll::Pending => {
                 // Only the first of consecutive pending reads starts a wait.
@@ -44,8 +49,14 @@ impl ReadTimer {
             }
             Poll::Ready(frame) => {
                 self.end_wait();
-                if frame.is_none() {
-                    self.flush();
+                match frame {
+                    Some(Ok(frame)) => {
+                        if let Some(data) = frame.data_ref() {
+                            self.bytes = self.bytes.saturating_add(data.remaining() as u64);
+                        }
+                    }
+                    Some(Err(_)) => {}
+                    None => self.flush(),
                 }
             }
         }
@@ -57,27 +68,29 @@ impl ReadTimer {
         }
     }
 
-    /// Adds the waiting time accumulated so far to the request's metrics.
+    /// Adds the waiting time and bytes accumulated so far to the request's metrics.
     fn flush(&mut self) {
         self.end_wait();
         let waiting = std::mem::take(&mut self.waiting);
-        if !waiting.is_zero() {
-            self.state.add_request_read_duration(waiting);
+        let bytes = std::mem::take(&mut self.bytes);
+        if !waiting.is_zero() || bytes != 0 {
+            self.state.add_request_body_reads(waiting, bytes);
         }
     }
 }
 
-impl Drop for ReadTimer {
+impl Drop for RequestBodyMeter {
     fn drop(&mut self) {
         self.flush();
     }
 }
 
-impl fmt::Debug for ReadTimer {
+impl fmt::Debug for RequestBodyMeter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReadTimer")
+        f.debug_struct("RequestBodyMeter")
             .field("waiting", &self.waiting)
             .field("pending_since", &self.pending_since)
+            .field("bytes", &self.bytes)
             .finish_non_exhaustive()
     }
 }

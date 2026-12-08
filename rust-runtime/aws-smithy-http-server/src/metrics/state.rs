@@ -177,13 +177,13 @@ impl MetricsState {
         }
     }
 
-    /// Adds `duration` to the time spent waiting for request body data, if metrics are enabled.
-    pub(crate) fn add_request_read_duration(&self, duration: Duration) {
+    /// Adds `waiting` to the time spent waiting for request body data, and `bytes` to the number
+    /// of request body bytes read, if metrics are enabled.
+    pub(crate) fn add_request_body_reads(&self, waiting: Duration, bytes: u64) {
         if let Some(metrics) = self.inner.metrics() {
-            metrics
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .request_read_duration += duration;
+            let mut metrics = metrics.lock().unwrap_or_else(PoisonError::into_inner);
+            metrics.request_read_duration += waiting;
+            metrics.request_content_length = metrics.request_content_length.saturating_add(bytes);
         }
     }
 
@@ -216,15 +216,19 @@ impl MetricsState {
     }
 
     /// Produces the final metrics and invokes the registered callbacks in reverse order of
-    /// registration.
+    /// registration. `response_content_length` is the number of response body bytes sent.
     ///
     /// A panicking callback is logged and does not prevent the remaining callbacks from running.
-    fn finish(&self) {
+    fn finish(&self, response_content_length: u64) {
         let end_time = now();
         // Neither lock is held while taking the other, or while running callbacks.
         let callbacks = mem::take(&mut *(self.inner.callbacks).lock().unwrap_or_else(PoisonError::into_inner));
-        let metrics = (self.inner.metrics())
-            .map(|metrics| metrics.lock().unwrap_or_else(PoisonError::into_inner).finish(end_time));
+        let metrics = (self.inner.metrics()).map(|metrics| {
+            metrics
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(end_time, response_content_length)
+        });
         run_callbacks(callbacks, metrics);
     }
 
@@ -279,6 +283,8 @@ struct InProgressMetrics {
     operation: Option<ShapeId>,
     /// Time spent waiting for request body data so far.
     request_read_duration: Duration,
+    /// Request body bytes read so far.
+    request_content_length: u64,
     /// When the service produced the response, if it has.
     response_time: Option<Instant>,
     concurrent_requests_count: usize,
@@ -302,11 +308,12 @@ impl InProgressMetrics {
             outcome: None,
             operation: None,
             request_read_duration: Duration::ZERO,
+            request_content_length: 0,
             response_time: None,
         }
     }
 
-    fn finish(&self, end_time: Instant) -> RequestMetrics {
+    fn finish(&self, end_time: Instant, response_content_length: u64) -> RequestMetrics {
         RequestMetrics {
             concurrent_requests_count: self.concurrent_requests_count,
             #[cfg(feature = "request-id")]
@@ -321,9 +328,11 @@ impl InProgressMetrics {
             outcome: self.outcome.clone(),
             operation: self.operation.clone(),
             request_read_duration: self.request_read_duration,
+            request_content_length: self.request_content_length,
             response_send_duration: self
                 .response_time
                 .map(|response_time| end_time.saturating_duration_since(response_time)),
+            response_content_length: self.response_time.map(|_| response_content_length),
         }
     }
 }
@@ -354,6 +363,8 @@ impl Drop for ConcurrentRequestGuard {
 pub(crate) struct Finisher {
     state: Option<MetricsState>,
     concurrent_request: Option<ConcurrentRequestGuard>,
+    /// Response body bytes sent so far.
+    response_content_length: u64,
 }
 
 impl Finisher {
@@ -362,14 +373,20 @@ impl Finisher {
         Self {
             state: Some(state),
             concurrent_request,
+            response_content_length: 0,
         }
     }
 
     pub(crate) fn finish(&mut self) {
         self.concurrent_request = None;
         if let Some(state) = self.state.take() {
-            state.finish();
+            state.finish(self.response_content_length);
         }
+    }
+
+    /// Counts `bytes` more response body bytes as sent.
+    pub(crate) fn add_response_content_length(&mut self, bytes: u64) {
+        self.response_content_length = self.response_content_length.saturating_add(bytes);
     }
 
     /// Records how the request turned out, unless it has already finished.
@@ -406,7 +423,7 @@ mod tests {
     #[test]
     fn callbacks_registered_after_the_request_finishes_receive_none_when_the_state_is_dropped() {
         let state = enabled_state();
-        state.finish();
+        state.finish(0);
         let received = Arc::new(Mutex::new(Vec::new()));
         state.push_callback(Box::new({
             let received = received.clone();
