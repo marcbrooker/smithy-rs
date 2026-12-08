@@ -183,6 +183,7 @@
 //! | `smithy_server_server_error` | Whether the request failed because of the server |
 //! | `smithy_server_total_time` | Time from when the request reached the Smithy service until its response was fully sent |
 //! | `smithy_server_processing_time` | `smithy_server_total_time`, minus the time spent waiting for the request body to arrive and sending the response |
+//! | `smithy_server_success_processing_time` | `smithy_server_processing_time`, published only for requests that succeeded |
 //! | `smithy_server_request_content_length` | Bytes of request body data the Smithy service read, as received by the service (before any decompression by its layers or plugins) |
 //! | `smithy_server_response_content_length` | Bytes of response body data the Smithy service sent, as it left the service |
 //!
@@ -191,7 +192,8 @@
 //!
 //! `smithy_server_http_status_code`, `smithy_server_success`, `smithy_server_client_error`,
 //! `smithy_server_server_error` and `smithy_server_response_content_length` are absent if the
-//! service produced no response. Requests are
+//! service produced no response. `smithy_server_success_processing_time` is absent unless the
+//! request succeeded. Requests are
 //! classified as successes, client errors or server errors as described by
 //! [`Outcome`](aws_smithy_http_server::metrics::Outcome).
 //!

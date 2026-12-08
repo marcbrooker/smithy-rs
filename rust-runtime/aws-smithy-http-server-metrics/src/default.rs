@@ -122,6 +122,8 @@ pub(crate) struct DefaultMetrics {
     pub(crate) total_time: Option<Duration>,
     /// `total_time`, minus the time spent waiting for the request body and sending the response.
     pub(crate) processing_time: Option<Duration>,
+    /// `processing_time`, published only for requests that succeeded.
+    pub(crate) success_processing_time: Option<Duration>,
     /// Bytes of request body data the service read.
     #[metrics(unit = Byte)]
     pub(crate) request_content_length: Option<u64>,
@@ -148,6 +150,9 @@ impl DefaultMetrics {
         let total_time = metrics
             .end_time()
             .saturating_duration_since(metrics.start_time().instant);
+        let processing_time = total_time
+            .saturating_sub(metrics.request_read_duration())
+            .saturating_sub(metrics.response_send_duration().unwrap_or_default());
         Self {
             service: (!config.disable_service).then(|| metrics.service().name().to_owned()),
             service_version: metrics
@@ -183,11 +188,10 @@ impl DefaultMetrics {
                 .filter(|_| !config.disable_server_error)
                 .map(|fault| *fault == Some(Fault::Server)),
             total_time: (!config.disable_total_time).then_some(total_time),
-            processing_time: (!config.disable_processing_time).then(|| {
-                total_time
-                    .saturating_sub(metrics.request_read_duration())
-                    .saturating_sub(metrics.response_send_duration().unwrap_or_default())
-            }),
+            processing_time: (!config.disable_processing_time).then_some(processing_time),
+            success_processing_time: (!config.disable_success_processing_time
+                && fault == Some(None))
+            .then_some(processing_time),
             request_content_length: (!config.disable_request_content_length)
                 .then(|| metrics.request_content_length()),
             response_content_length: metrics
@@ -212,6 +216,7 @@ pub(crate) struct DefaultMetricsConfig {
     pub(crate) disable_server_error: bool,
     pub(crate) disable_total_time: bool,
     pub(crate) disable_processing_time: bool,
+    pub(crate) disable_success_processing_time: bool,
     pub(crate) disable_request_content_length: bool,
     pub(crate) disable_response_content_length: bool,
 }
