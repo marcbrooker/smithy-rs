@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use crate::crypto::{sha256, HmacSha256};
+use crate::crypto::{sha256, HmacSha256, SHA256_OUTPUT_SIZE};
 use crate::{
     date_time::{format_date, format_date_time},
     http_request::SigningError,
@@ -38,6 +38,25 @@ pub fn generate_signing_key(
     region: &str,
     service: &str,
 ) -> impl AsRef<[u8]> {
+    // The key depends only on the secret, the signing date, the region and the service, so it is
+    // the same for every request signed with these in one day. Deriving it takes four chained
+    // HMACs; remember recent results per thread instead of redoing them for each request.
+    let date = format_date(time);
+    let secret_digest = sha256(secret.as_bytes());
+    if let Some(key) = signing_key_cache::lookup(&secret_digest, &date, region, service) {
+        return key;
+    }
+    let key = derive_signing_key(secret, &date, region, service);
+    signing_key_cache::insert(&secret_digest, &date, region, service, key);
+    key
+}
+
+fn derive_signing_key(
+    secret: &str,
+    date: &str,
+    region: &str,
+    service: &str,
+) -> [u8; SHA256_OUTPUT_SIZE] {
     // kSecret = your secret access key
     // kDate = HMAC("AWS4" + kSecret, Date)
     // kRegion = HMAC(kDate, Region)
@@ -46,7 +65,7 @@ pub fn generate_signing_key(
 
     let secret = format!("AWS4{secret}");
     let mut mac = HmacSha256::new(secret.as_ref());
-    mac.update(format_date(time).as_bytes());
+    mac.update(date.as_bytes());
     let tag = mac.finalize();
 
     // sign region
@@ -63,6 +82,89 @@ pub fn generate_signing_key(
     let mut mac = HmacSha256::new(&tag);
     mac.update("aws4_request".as_bytes());
     mac.finalize()
+}
+
+/// Per-thread cache of derived signing keys.
+///
+/// Entries are identified by the SHA-256 digest of the secret, not the secret, so no extra copy of
+/// the secret is kept. The derived key itself is held, as it is by any signer that caches it; it is
+/// scoped to one day, one region and one service. The cache is per thread so concurrent requests
+/// never contend on it. It stores the key bytes rather than a backend type, so it is the same for
+/// every crypto backend.
+///
+/// Like the derivation itself, which does not wipe the key or its intermediate tags, the cache does
+/// not zeroize entries when they are replaced or when the thread exits.
+mod signing_key_cache {
+    use crate::crypto::SHA256_OUTPUT_SIZE;
+    use std::cell::RefCell;
+
+    const ENTRIES: usize = 4;
+
+    type Bytes32 = [u8; SHA256_OUTPUT_SIZE];
+
+    struct Entry {
+        secret_digest: Bytes32,
+        date: String,
+        region: String,
+        service: String,
+        key: Bytes32,
+    }
+
+    #[derive(Default)]
+    struct Cache {
+        entries: Vec<Entry>,
+        next_evict: usize,
+    }
+
+    thread_local! {
+        static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    }
+
+    pub(super) fn lookup(
+        secret_digest: &Bytes32,
+        date: &str,
+        region: &str,
+        service: &str,
+    ) -> Option<Bytes32> {
+        CACHE.with(|c| {
+            c.borrow()
+                .entries
+                .iter()
+                .find(|e| {
+                    e.secret_digest == *secret_digest
+                        && e.date == date
+                        && e.region == region
+                        && e.service == service
+                })
+                .map(|e| e.key)
+        })
+    }
+
+    pub(super) fn insert(
+        secret_digest: &Bytes32,
+        date: &str,
+        region: &str,
+        service: &str,
+        key: Bytes32,
+    ) {
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            let entry = Entry {
+                secret_digest: *secret_digest,
+                date: date.to_owned(),
+                region: region.to_owned(),
+                service: service.to_owned(),
+                key,
+            };
+            if c.entries.len() < ENTRIES {
+                c.entries.push(entry);
+            } else {
+                let i = c.next_evict;
+                c.entries[i] = entry;
+                c.next_evict = (i + 1) % ENTRIES;
+            }
+        });
+    }
 }
 
 /// Parameters to use when signing.
@@ -312,5 +414,28 @@ f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"#;
         let actual = sha256_hex_string([]);
         assert_eq!(expected, actual);
         assert_eq!(EMPTY_PAYLOAD_SHA256, actual);
+    }
+
+    #[test]
+    fn cached_signing_key_matches_fresh_derivation() {
+        use super::derive_signing_key;
+        use std::time::{Duration, SystemTime};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_440_938_160);
+        let t1 = t0 + Duration::from_secs(2 * 86_400);
+        // Repeats hit the cache; every combination must still equal a fresh derivation, which
+        // also covers entries differing in only one of secret, date, region and service.
+        for _ in 0..3 {
+            for secret in ["s1", "s2"] {
+                for (t, date) in [(t0, "20150830"), (t1, "20150901")] {
+                    for region in ["us-east-1", "eu-west-1"] {
+                        for service in ["s3", "iam"] {
+                            let got = generate_signing_key(secret, t, region, service);
+                            let want = derive_signing_key(secret, date, region, service);
+                            assert_eq!(got.as_ref(), want.as_slice());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
