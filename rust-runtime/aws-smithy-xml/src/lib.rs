@@ -23,3 +23,4 @@ pub mod encode;
 mod escape;
 pub mod protocol;
 mod unescape;
+mod unescape_fast;
