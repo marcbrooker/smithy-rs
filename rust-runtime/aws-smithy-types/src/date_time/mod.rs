@@ -18,6 +18,7 @@ use std::time::UNIX_EPOCH;
 #[cfg(all(aws_sdk_unstable, feature = "serde-deserialize"))]
 mod de;
 mod format;
+mod rfc3339_fast;
 #[cfg(all(aws_sdk_unstable, feature = "serde-serialize"))]
 mod ser;
 

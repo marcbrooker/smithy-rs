@@ -393,6 +393,7 @@ pub(crate) mod rfc3339 {
     use crate::date_time::format::{
         DateTimeFormatError, DateTimeFormatErrorKind, DateTimeParseError, DateTimeParseErrorKind,
     };
+    use crate::date_time::rfc3339_fast::{self, Parsed};
     use crate::DateTime;
     use time::format_description::well_known::Rfc3339;
     use time::OffsetDateTime;
@@ -409,6 +410,18 @@ pub(crate) mod rfc3339 {
     // Timezones not supported:
     // Not OK: 1985-04-12T23:20:50-02:00
     pub(crate) fn parse(
+        s: &str,
+        allow_offsets: AllowOffsets,
+    ) -> Result<DateTime, DateTimeParseError> {
+        // Fast path for the common `YYYY-MM-DDTHH:MM:SS[.f{1,9}]Z` forms. Everything else
+        // (offsets, lower case, errors, ...) takes the general path below unchanged.
+        if let Parsed::Instant { seconds, nanos } = rfc3339_fast::parse(s.as_bytes()) {
+            return Ok(DateTime::from_secs_and_nanos(seconds, nanos));
+        }
+        parse_general(s, allow_offsets)
+    }
+
+    pub(crate) fn parse_general(
         s: &str,
         allow_offsets: AllowOffsets,
     ) -> Result<DateTime, DateTimeParseError> {
@@ -895,6 +908,235 @@ mod tests {
             let formatted = epoch_seconds::format(&date_time);
             prop_assert_eq!(epoch_seconds_reference(&date_time), formatted.clone());
             prop_assert_eq!(date_time, epoch_seconds::parse(&formatted).unwrap());
+        }
+    }
+
+    /// Differential tests for the byte-kernel fast path in `rfc3339_fast`: whenever it accepts an
+    /// input, the general parser must accept it with the same result under both offset policies.
+    mod fast_path {
+        use super::*;
+        use crate::date_time::rfc3339_fast::{self, Parsed};
+
+        fn fast(s: &str) -> Option<DateTime> {
+            match rfc3339_fast::parse(s.as_bytes()) {
+                Parsed::Unsupported => None,
+                Parsed::Instant { seconds, nanos } => {
+                    Some(DateTime::from_secs_and_nanos(seconds, nanos))
+                }
+            }
+        }
+
+        fn mk(o: &AllowOffsets) -> AllowOffsets {
+            match o {
+                AllowOffsets::OffsetsAllowed => AllowOffsets::OffsetsAllowed,
+                AllowOffsets::OffsetsForbidden => AllowOffsets::OffsetsForbidden,
+            }
+        }
+
+        /// Returns whether the fast path accepted `s`.
+        fn check(s: &str) -> bool {
+            let fast = fast(s);
+            if let Some(fast) = fast {
+                for offsets in [AllowOffsets::OffsetsAllowed, AllowOffsets::OffsetsForbidden] {
+                    let general = rfc3339::parse_general(s, offsets);
+                    assert_eq!(general.ok(), Some(fast), "input {s:?}");
+                }
+            }
+            // The public entry point agrees with the general parser in every case.
+            for offsets in [AllowOffsets::OffsetsAllowed, AllowOffsets::OffsetsForbidden] {
+                let general = rfc3339::parse_general(s, mk(&offsets)).ok();
+                let public = rfc3339::parse(s, offsets).ok();
+                assert_eq!(public, general, "input {s:?}");
+            }
+            fast.is_some()
+        }
+
+        fn is_leap(y: u32) -> bool {
+            y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400))
+        }
+
+        #[test]
+        fn ordinary_inputs_take_the_fast_path() {
+            assert_eq!(fast("1970-01-01T00:00:00Z"), Some(DateTime::from_secs(0)));
+            assert_eq!(
+                fast("2024-04-01T12:00:00.000Z"),
+                Some(DateTime::from_secs(1711972800))
+            );
+            assert_eq!(
+                fast("1985-04-12T23:20:50.52Z"),
+                Some(DateTime::from_secs_and_nanos(482196050, 520_000_000))
+            );
+            assert_eq!(
+                fast("0001-01-01T00:00:00Z"),
+                Some(DateTime::from_secs(-62135596800))
+            );
+            assert_eq!(
+                fast("9999-12-31T23:59:59.999999999Z"),
+                Some(DateTime::from_secs_and_nanos(253402300799, 999_999_999))
+            );
+            assert_eq!(
+                fast("2000-02-29T00:00:00Z"),
+                Some(DateTime::from_secs(951782400))
+            );
+            for s in [
+                "2024-04-01T12:00:00.000Z",
+                "2024-04-01T12:00:00Z",
+                "1999-12-31T23:59:59.5Z",
+            ] {
+                assert!(check(s));
+            }
+        }
+
+        #[test]
+        fn declined_inputs() {
+            for s in [
+                "",
+                "2024-04-01T12:00:00",
+                "2024-04-01t12:00:00Z",
+                "2024-04-01T12:00:00z",
+                "2024-04-01 12:00:00Z",
+                "2024-04-01T12:00:00.Z",
+                "2024-04-01T12:00:00.1234567890Z",
+                "2024-04-01T12:00:00+00:00",
+                "2024-04-01T12:00:00-02:00",
+                "2024-04-01T12:00:60Z",
+                "2024-04-01T24:00:00Z",
+                "2024-04-01T12:60:00Z",
+                "2024-13-01T12:00:00Z",
+                "2024-00-01T12:00:00Z",
+                "2024-04-00T12:00:00Z",
+                "2024-04-31T12:00:00Z",
+                "2023-02-29T12:00:00Z",
+                "1900-02-29T12:00:00Z",
+                "0000-01-01T00:00:00Z",
+                "+2024-04-01T12:00:00Z",
+                "2024-04-01T12:00:00,5Z",
+                "2024-04-01T12:00:00.5Z ",
+                " 2024-04-01T12:00:00.5Z",
+                "2024-04-01T12:00:00\u{e9}Z",
+                "2024-04-01T12:00:0\u{e9}Z",
+            ] {
+                assert!(!check(s), "{s:?} should be declined");
+            }
+        }
+
+        #[test]
+        fn every_calendar_date() {
+            // Every year, with the days around the end of each month, covers each month length
+            // and leap years (including 1900 and 2000-style centuries).
+            for year in 1..=9999u32 {
+                for month in 1..=12u32 {
+                    let len = match month {
+                        2 if is_leap(year) => 29,
+                        2 => 28,
+                        4 | 6 | 9 | 11 => 30,
+                        _ => 31,
+                    };
+                    for day in [0, 1, 2, len - 1, len, len + 1, 32, 99] {
+                        let s = format!("{year:04}-{month:02}-{day:02}T01:02:03Z");
+                        let accepted = check(&s);
+                        assert_eq!(accepted, (1..=len).contains(&day), "{s}");
+                    }
+                }
+            }
+            // Every day of every year in the neighbourhood of the epoch and the range ends.
+            for year in (1..=40).chain(1900..=2100).chain(9960..=9999) {
+                for month in 1..=12u32 {
+                    for day in 1..=31u32 {
+                        check(&format!("{year:04}-{month:02}-{day:02}T23:59:59.999Z"));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn time_of_day_and_fraction_sweeps() {
+            for n in 0..=99u32 {
+                assert_eq!(check(&format!("2024-04-01T{n:02}:00:00Z")), n < 24);
+                assert_eq!(check(&format!("2024-04-01T00:{n:02}:00Z")), n < 60);
+                assert_eq!(check(&format!("2024-04-01T00:00:{n:02}Z")), n < 60);
+            }
+            for digits in 0..=12usize {
+                for fill in ['0', '1', '5', '9'] {
+                    let frac: String = std::iter::repeat_n(fill, digits).collect();
+                    let s = format!("2024-04-01T12:00:00.{frac}Z");
+                    assert_eq!(check(&s), (1..=9).contains(&digits), "{s}");
+                }
+            }
+            for n in (1..1000).chain((1000..1_000_000_000u32).step_by(99_991)) {
+                for width in [9usize, 10] {
+                    let s = format!("2024-04-01T12:00:00.{n:0width$}Z");
+                    check(&s);
+                }
+            }
+        }
+
+        /// Deterministic xorshift, so that failures reproduce.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+
+        #[test]
+        fn mutated_inputs() {
+            let alphabet: Vec<char> = "0123456789-:.TtZz+ ,/\n\u{e9}\u{0663}".chars().collect();
+            let bases = [
+                "2024-04-01T12:00:00Z",
+                "2024-04-01T12:00:00.000Z",
+                "1985-04-12T23:20:50.52Z",
+                "9999-12-31T23:59:59.999999999Z",
+                "0001-01-01T00:00:00.1Z",
+            ];
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+            let mut accepted = 0;
+            for _ in 0..100_000 {
+                let mut chars: Vec<char> = bases[rng.below(bases.len() as u64) as usize]
+                    .chars()
+                    .collect();
+                for _ in 0..1 + rng.below(3) {
+                    let at = rng.below(chars.len() as u64 + 1) as usize;
+                    let c = alphabet[rng.below(alphabet.len() as u64) as usize];
+                    match rng.below(3) {
+                        0 if at < chars.len() => chars[at] = c,
+                        1 => chars.insert(at, c),
+                        _ if at < chars.len() => {
+                            chars.remove(at);
+                        }
+                        _ => {}
+                    }
+                }
+                let s: String = chars.into_iter().collect();
+                accepted += check(&s) as u32;
+            }
+            assert!(accepted > 1000, "mutations should still hit the fast path");
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(20000))]
+
+            #[test]
+            fn structured_fields(
+                year in 0..10000u32, month in 0..14u32, day in 0..34u32,
+                hour in 0..26u32, minute in 0..62u32, second in 0..62u32,
+                frac in proptest::option::of("[0-9]{0,11}"),
+            ) {
+                let frac = frac.map(|f| format!(".{f}")).unwrap_or_default();
+                let s = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{frac}Z");
+                check(&s);
+            }
+
+            #[test]
+            fn arbitrary_strings(s in "[0-9TZtz:.+ -]{0,40}") {
+                check(&s);
+            }
         }
     }
 }
