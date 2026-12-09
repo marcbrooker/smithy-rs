@@ -45,8 +45,51 @@ impl Url<'_> {
     }
 }
 
+// Endpoint resolution runs on every request and usually parses the same few strings (the
+// configured endpoint). Parsing is a pure function of the input, so remember recent successes.
+// The cache is per thread, so concurrent requests do not share (and contend on) any state.
+const CACHE_ENTRIES: usize = 8;
+
+#[derive(Default)]
+struct ParseCache {
+    entries: Vec<(String, Uri, ParsedUrl)>,
+    next_evict: usize,
+}
+
+thread_local! {
+    static PARSE_CACHE: std::cell::RefCell<ParseCache> = std::cell::RefCell::new(ParseCache::default());
+}
+
+fn cache_lookup(raw: &str) -> Option<(Uri, ParsedUrl)> {
+    PARSE_CACHE.with(|c| {
+        c.borrow()
+            .entries
+            .iter()
+            .find(|(k, _, _)| k == raw)
+            .map(|(_, uri, url)| (uri.clone(), url.clone()))
+    })
+}
+
+fn cache_insert(raw: &str, uri: &Uri, url: &ParsedUrl) {
+    PARSE_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let entry = (raw.to_owned(), uri.clone(), url.clone());
+        if c.entries.len() < CACHE_ENTRIES {
+            c.entries.push(entry);
+        } else {
+            let i = c.next_evict;
+            c.entries[i] = entry;
+            c.next_evict = (i + 1) % CACHE_ENTRIES;
+        }
+    });
+}
+
 pub(crate) fn parse_url<'a>(url: &'a str, e: &mut DiagnosticCollector) -> Option<Url<'a>> {
     let raw = url;
+    // Only successful parses are cached, so errors are still reported on every call.
+    if let Some((uri, url)) = cache_lookup(raw) {
+        return Some(Url { url, uri, raw });
+    }
     let uri: Uri = e.capture(url.parse())?;
     let url: ParsedUrl = e.capture(url.parse())?;
     if let Some(query) = uri.query() {
@@ -60,6 +103,7 @@ pub(crate) fn parse_url<'a>(url: &'a str, e: &mut DiagnosticCollector) -> Option
         ));
         return None;
     }
+    cache_insert(raw, &uri, &url);
     Some(Url { url, uri, raw })
 }
 
@@ -106,5 +150,40 @@ mod test {
     fn only_http_https_supported() {
         let url = "wss://localhost:8443/path";
         assert_eq!(parse_url(url, &mut DiagnosticCollector::new()), None);
+    }
+}
+
+#[cfg(test)]
+mod cache_test {
+    use super::*;
+
+    #[test]
+    fn cached_result_matches_fresh_parse() {
+        let url = "https://example.com:8443/base";
+        let first = parse_url(url, &mut DiagnosticCollector::new()).expect("valid");
+        let second = parse_url(url, &mut DiagnosticCollector::new()).expect("valid");
+        assert_eq!(first, second);
+        assert_eq!(second.authority(), "example.com:8443");
+        assert_eq!(second.path(), "/base");
+    }
+
+    #[test]
+    fn failures_are_not_cached_and_still_report() {
+        for _ in 0..3 {
+            let mut diag = DiagnosticCollector::new();
+            assert!(parse_url("https://example.com/?q=1", &mut diag).is_none());
+            assert!(diag.take_last_error().is_some());
+        }
+    }
+
+    #[test]
+    fn eviction_keeps_results_correct() {
+        for i in 0..(CACHE_ENTRIES * 3) {
+            let u = format!("https://h{i}.example.com");
+            let a = parse_url(&u, &mut DiagnosticCollector::new()).unwrap();
+            let b = parse_url(&u, &mut DiagnosticCollector::new()).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(b.authority(), format!("h{i}.example.com"));
+        }
     }
 }
