@@ -58,6 +58,7 @@
 //! # }
 //! ```
 
+mod canonical_headers;
 mod canonical_request;
 mod error;
 mod settings;

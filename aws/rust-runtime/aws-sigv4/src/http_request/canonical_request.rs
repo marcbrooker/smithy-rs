@@ -4,6 +4,7 @@
  */
 
 use crate::date_time::{format_date, format_date_time};
+use crate::http_request::canonical_headers;
 use crate::http_request::error::CanonicalRequestError;
 use crate::http_request::settings::SessionTokenMode;
 use crate::http_request::settings::UriPathNormalizationMode;
@@ -152,8 +153,51 @@ pub(crate) struct CanonicalRequest<'a> {
     pub(crate) method: &'a str,
     pub(crate) path: Cow<'a, str>,
     pub(crate) params: Option<String>,
-    pub(crate) headers: HeaderMap,
+    pub(crate) headers: CanonicalHeaders,
     pub(crate) values: SignatureValues<'a>,
+}
+
+/// Result of the fast path.
+struct FastHeaders {
+    /// `name1;name2;...`
+    signed_headers: String,
+    /// `name:value\n` for each signed header.
+    block: String,
+}
+
+/// The canonical headers of a request, in one of two forms.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CanonicalHeaders {
+    /// Built by the general path; the signed header names are in `SignedHeaders`.
+    Map(HeaderMap),
+    /// The finished `name:value\n` block from `canonical_headers::Headers`.
+    Block(String),
+}
+
+impl CanonicalHeaders {
+    /// Looks up the (joined) value of a header. Only headers that are in the signed block are
+    /// visible on the `Block` form.
+    #[cfg(test)]
+    pub(crate) fn get(&self, name: &str) -> Option<String> {
+        match self {
+            CanonicalHeaders::Map(map) => {
+                let values: Vec<&str> = map
+                    .get_all(name)
+                    .into_iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect();
+                if values.is_empty() {
+                    None
+                } else {
+                    Some(values.join(","))
+                }
+            }
+            CanonicalHeaders::Block(block) => block
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+                .map(str::to_owned),
+        }
+    }
 }
 
 impl CanonicalRequest<'_> {
@@ -195,9 +239,22 @@ impl CanonicalRequest<'_> {
         let payload_hash = Self::payload_hash(req.body());
 
         let date_time = format_date_time(*params.time());
-        let (signed_headers, canonical_headers) =
-            Self::headers(req, params, &payload_hash, &date_time)?;
-        let signed_headers = SignedHeaders::new(signed_headers);
+        let (signed_headers, canonical_headers) = match Self::fast_headers(
+            req,
+            params,
+            creds.session_token(),
+            &payload_hash,
+            &date_time,
+        ) {
+            Some(fast) => (
+                SignedHeaders::from_formatted(fast.signed_headers),
+                CanonicalHeaders::Block(fast.block),
+            ),
+            None => {
+                let (names, map) = Self::headers(req, params, &payload_hash, &date_time)?;
+                (SignedHeaders::new(names), CanonicalHeaders::Map(map))
+            }
+        };
 
         let security_token = match params.settings().session_token_mode {
             SessionTokenMode::Include => creds.session_token(),
@@ -262,6 +319,93 @@ impl CanonicalRequest<'_> {
             values,
         };
         Ok(creq)
+    }
+
+    /// Fast path for header-signed requests with ordinary header names and values. Returns `None`
+    /// when `Self::headers` must be used, which gives identical results elsewhere.
+    fn fast_headers(
+        req: &SignableRequest<'_>,
+        params: &SigningParams<'_>,
+        session_token: Option<&str>,
+        payload_hash: &str,
+        date_time: &str,
+    ) -> Option<FastHeaders> {
+        let settings = params.settings();
+        if settings.signature_location != SignatureLocation::Headers
+            || settings.session_token_name_override.is_some()
+        {
+            return None;
+        }
+        #[cfg(feature = "sigv4a")]
+        if params.region_set().is_some() {
+            return None;
+        }
+        let uri = req.uri();
+        let authority = uri.authority()?;
+
+        // The redacted `Display` finds a sensitive header's length from its line in the block, which
+        // is only the sum of its values when the header is not repeated.
+        let mut seen_sensitive = [false; SIGV4_SENSITIVE_HEADERS.len()];
+        let mut h = canonical_headers::Headers::new(req.headers().len());
+        for (name, value) in req.headers() {
+            if let Some(i) = SIGV4_SENSITIVE_HEADERS
+                .iter()
+                .position(|d| name.eq_ignore_ascii_case(d))
+            {
+                if std::mem::replace(&mut seen_sensitive[i], true) {
+                    return None;
+                }
+            }
+            if !h.add_request_header(name.as_bytes(), value.as_bytes()) {
+                return None;
+            }
+        }
+        // Same host value as `Self::insert_host_header`.
+        let host = match uri.host() {
+            Some(host) if is_port_scheme_default(uri.scheme(), uri.port()) => host,
+            _ => authority.as_str(),
+        };
+        if !h.add_host_if_absent(host.as_bytes()) {
+            return None;
+        }
+        // Same order as `Self::headers`. Each of these replaces any request header of the same name.
+        if !h.set(header::X_AMZ_DATE.as_bytes(), date_time.as_bytes(), false) {
+            return None;
+        }
+        // In `Exclude` mode a header with the token's name is never signed, even one the caller
+        // supplied and the credentials have no token to replace it with.
+        let exclude_token = settings.session_token_mode == SessionTokenMode::Exclude;
+        if session_token.is_some() || exclude_token {
+            let token = session_token.unwrap_or_default();
+            if !h.set(
+                header::X_AMZ_SECURITY_TOKEN.as_bytes(),
+                token.as_bytes(),
+                exclude_token,
+            ) {
+                return None;
+            }
+        }
+        if settings.payload_checksum_kind == PayloadChecksumKind::XAmzSha256
+            && !h.set(
+                header::X_AMZ_CONTENT_SHA_256.as_bytes(),
+                payload_hash.as_bytes(),
+                false,
+            )
+        {
+            return None;
+        }
+        if let Some(excluded) = settings.excluded_headers.as_ref() {
+            for name in excluded {
+                h.remove_named(name.as_bytes());
+            }
+        }
+        let (signed_headers, block) = h.finish();
+        Some(FastHeaders {
+            // Names are ASCII and values were copied from `&str` inputs, so this cannot fail;
+            // declining is the safe answer if it ever does.
+            signed_headers: String::from_utf8(signed_headers).ok()?,
+            block: String::from_utf8(block).ok()?,
+        })
     }
 
     fn headers(
@@ -483,9 +627,8 @@ impl CanonicalRequest<'_> {
         date_header
     }
 
-    fn header_values_for(&self, key: impl AsHeaderName) -> String {
-        let values: Vec<&str> = self
-            .headers
+    fn header_values_for(map: &HeaderMap, key: impl AsHeaderName) -> String {
+        let values: Vec<&str> = map
             .get_all(key)
             .into_iter()
             .map(|value| {
@@ -496,15 +639,15 @@ impl CanonicalRequest<'_> {
         values.join(",")
     }
 
-    fn redacted_header_values_for(&self, key: &HeaderName) -> String {
-        let values = self.headers.get_all(key);
+    fn redacted_header_values_for(map: &HeaderMap, key: &HeaderName) -> String {
+        let values = map.get_all(key);
         // The signer marks the session token it adds as sensitive, whatever its header name
         // (`session_token_name_override`).
         if is_sensitive_sigv4(key.as_str()) || values.iter().any(HeaderValue::is_sensitive) {
             let total_len: usize = values.iter().map(|v| v.as_bytes().len()).sum();
             format!("** redacted (length={total_len}) **")
         } else {
-            self.header_values_for(key)
+            Self::header_values_for(map, key)
         }
     }
 
@@ -522,9 +665,14 @@ impl fmt::Display for CanonicalRequest<'_> {
         writeln!(f, "{}", self.path)?;
         writeln!(f, "{}", self.params.as_deref().unwrap_or(""))?;
         // write out _all_ the headers
-        for header in &self.values.signed_headers().headers {
-            write!(f, "{}:", header.0.as_str())?;
-            writeln!(f, "{}", self.header_values_for(&header.0))?;
+        match &self.headers {
+            CanonicalHeaders::Map(map) => {
+                for header in &self.values.signed_headers().headers {
+                    write!(f, "{}:", header.0.as_str())?;
+                    writeln!(f, "{}", Self::header_values_for(map, &header.0))?;
+                }
+            }
+            CanonicalHeaders::Block(block) => f.write_str(block)?,
         }
         writeln!(f)?;
         // write out the signed headers
@@ -568,9 +716,28 @@ impl fmt::Display for RedactedCanonicalRequest<'_, '_> {
             }
         }
         writeln!(f)?;
-        for header in &self.0.values.signed_headers().headers {
-            write!(f, "{}:", header.0.as_str())?;
-            writeln!(f, "{}", self.0.redacted_header_values_for(&header.0))?;
+        match &self.0.headers {
+            CanonicalHeaders::Map(map) => {
+                for header in &self.0.values.signed_headers().headers {
+                    write!(f, "{}:", header.0.as_str())?;
+                    writeln!(
+                        f,
+                        "{}",
+                        CanonicalRequest::redacted_header_values_for(map, &header.0)
+                    )?;
+                }
+            }
+            CanonicalHeaders::Block(block) => {
+                // Header names never contain `:` and values never contain a newline.
+                for line in block.lines() {
+                    match line.split_once(':') {
+                        Some((name, value)) if is_sensitive_sigv4(name) => {
+                            writeln!(f, "{name}:** redacted (length={}) **", value.len())?
+                        }
+                        _ => writeln!(f, "{line}")?,
+                    }
+                }
+            }
         }
         writeln!(f)?;
         writeln!(f, "{}", self.0.values.signed_headers().as_str())?;
@@ -628,6 +795,14 @@ pub(crate) struct SignedHeaders {
 }
 
 impl SignedHeaders {
+    /// For the fast path, which produces the formatted list directly.
+    fn from_formatted(formatted: String) -> Self {
+        SignedHeaders {
+            headers: Vec::new(),
+            formatted,
+        }
+    }
+
     fn new(mut headers: Vec<CanonicalHeaderName>) -> Self {
         headers.sort();
         let formatted = Self::fmt(&headers);
@@ -835,7 +1010,7 @@ mod tests {
             "host;x-amz-content-sha256;x-amz-date;x-amz-object-attributes"
         );
         assert_eq!(
-            creq.header_values_for("x-amz-object-attributes"),
+            creq.headers.get("x-amz-object-attributes").unwrap(),
             "Checksum,ObjectSize",
         );
     }
@@ -855,7 +1030,7 @@ mod tests {
             let identity = Credentials::for_tests().into();
             let signing_params = signing_params(&identity, settings);
             let creq = CanonicalRequest::from(&req, &signing_params).unwrap();
-            creq.header_values_for("host")
+            creq.headers.get("host").unwrap()
         }
 
         // HTTP request with 80 port should not be signed with that port
@@ -1068,10 +1243,8 @@ mod tests {
 
         signing_params.set_session_token_mode(SessionTokenMode::Exclude);
         let creq = CanonicalRequest::from(&req, &signing_params).unwrap();
-        assert_eq!(
-            creq.headers.get("x-amz-security-token").unwrap(),
-            "notarealsessiontoken"
-        );
+        // Excluded from the signature: neither the signed header list nor the block mention it.
+        assert_eq!(creq.headers.get("x-amz-security-token"), None);
         assert_eq!(creq.values.signed_headers().as_str(), "host;x-amz-date");
     }
 
@@ -1426,5 +1599,160 @@ mod tests {
             output.contains("x-amz-content-sha256:"),
             "content-sha256 header must appear"
         );
+    }
+
+    // The fast path (`canonical_headers`) must agree with the general path whenever it answers,
+    // and must decline whenever the general path would fail.
+    mod fast_path_differential {
+        use super::*;
+        use crate::http_request::canonical_request::{
+            CanonicalHeaders, SignatureValues, SignedHeaders, SIGV4_SENSITIVE_HEADERS,
+        };
+        use crate::http_request::error::CanonicalRequestError;
+        use crate::http_request::SigningSettings;
+        use proptest::prelude::*;
+        use std::borrow::Cow;
+
+        fn general(
+            req: &SignableRequest<'_>,
+            params: &SigningParams<'_>,
+            payload_hash: &str,
+            date_time: &str,
+        ) -> Result<(String, String), CanonicalRequestError> {
+            let (names, map) = CanonicalRequest::headers(req, params, payload_hash, date_time)?;
+            let signed = SignedHeaders::new(names);
+            let mut block = String::new();
+            for h in &signed.headers {
+                block.push_str(h.0.as_str());
+                block.push(':');
+                block.push_str(&CanonicalRequest::header_values_for(&map, &h.0));
+                block.push('\n');
+            }
+            Ok((signed.formatted, block))
+        }
+
+        // Mostly ordinary names, sometimes hostile ones (non-token bytes, non-ASCII, Kelvin sign).
+        fn name() -> impl Strategy<Value = String> {
+            prop_oneof![
+                8 => "[A-Za-z0-9._-]{1,10}",
+                1 => "(host|Host|HOST|x-amz-date|X-Amz-Date|x-amz-security-token|x-amz-content-sha256|user-agent|authorization)",
+                1 => ".{0,6}",
+                1 => Just("\u{212a}ey".to_string()),
+            ]
+        }
+
+        // Every name in `SIGV4_SENSITIVE_HEADERS`, in mixed case, plus ordinary names.
+        fn sensitive_name() -> impl Strategy<Value = String> {
+            prop_oneof![
+                2 => "[a-z][a-z0-9-]{0,8}",
+                3 => prop::sample::select(SIGV4_SENSITIVE_HEADERS.to_vec()).prop_map(String::from),
+                1 => prop::sample::select(SIGV4_SENSITIVE_HEADERS.to_vec())
+                    .prop_map(|n| n.to_ascii_uppercase()),
+            ]
+        }
+
+        fn value() -> impl Strategy<Value = String> {
+            prop_oneof![
+                6 => "[ -~]{0,24}",
+                2 => "( |\t|a|b){0,12}",
+                1 => ".{0,12}",
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(20_000))]
+            #[test]
+            fn agrees_with_general_path(
+                headers in proptest::collection::vec((name(), value()), 0..10),
+                has_host_authority in any::<bool>(),
+                port in prop_oneof![Just(""), Just(":443"), Just(":80"), Just(":8080")],
+                checksum in any::<bool>(),
+                exclude_token in any::<bool>(),
+                with_token in any::<bool>(),
+                excluded in proptest::option::of(proptest::collection::vec(
+                    prop_oneof!["[a-z-]{1,8}", Just("user-agent".to_string()), Just("x-amz-date".to_string())], 0..4)),
+            ) {
+                let uri = if has_host_authority { format!("https://example.amazonaws.com{port}/p?a=b") } else { "/p?a=b".to_string() };
+                let hdrs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                let req = match SignableRequest::new("GET", &uri, hdrs.iter().copied(), SignableBody::Bytes(&[])) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(()),
+                };
+                let settings = SigningSettings {
+                    payload_checksum_kind: if checksum { PayloadChecksumKind::XAmzSha256 } else { PayloadChecksumKind::NoHeader },
+                    session_token_mode: if exclude_token { SessionTokenMode::Exclude } else { SessionTokenMode::Include },
+                    excluded_headers: excluded.map(|v| v.into_iter().map(Cow::Owned).collect()),
+                    ..Default::default()
+                };
+                let identity = if with_token { Credentials::for_tests_with_session_token() } else { Credentials::for_tests() }.into();
+                let params = signing_params(&identity, settings);
+                let payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+                let date_time = "20150830T123600Z";
+
+                // The general path panics without an authority; the fast path must decline then.
+                let expect = if has_host_authority || hdrs.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| general(&req, &params, payload_hash, date_time))).ok()
+                } else { None };
+                let fast = CanonicalRequest::fast_headers(&req, &params, params.credentials().unwrap().session_token(), payload_hash, date_time);
+                match (fast, expect) {
+                    (Some(f), Some(Ok((signed, block)))) => {
+                        prop_assert_eq!(f.signed_headers, signed);
+                        prop_assert_eq!(f.block, block);
+                    }
+                    (Some(_), other) => prop_assert!(false, "fast path answered where general path gave {:?}", other.map(|r| r.is_ok())),
+                    (None, _) => {}
+                }
+            }
+
+            // The redacted form (for logging) must also agree, including sensitive and repeated
+            // headers, so that a fast-path request logs exactly what the general path would.
+            #[test]
+            fn redacted_output_agrees_with_general_path(
+                headers in proptest::collection::vec((sensitive_name(), value()), 0..8),
+                with_token in any::<bool>(),
+                checksum in any::<bool>(),
+            ) {
+                let hdrs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                let req = match SignableRequest::new("GET", "https://example.amazonaws.com/p?a=b", hdrs.iter().copied(), SignableBody::Bytes(&[])) {
+                    Ok(r) => r,
+                    Err(_) => return Ok(()),
+                };
+                let settings = SigningSettings {
+                    payload_checksum_kind: if checksum { PayloadChecksumKind::XAmzSha256 } else { PayloadChecksumKind::NoHeader },
+                    ..Default::default()
+                };
+                let identity = if with_token { Credentials::for_tests_with_session_token() } else { Credentials::for_tests() }.into();
+                let params = signing_params(&identity, settings);
+                let Ok(fast) = CanonicalRequest::from(&req, &params) else { return Ok(()) };
+                if !matches!(fast.headers, CanonicalHeaders::Block(_)) {
+                    return Ok(());
+                }
+                // The same request with its headers rebuilt by the general path.
+                let mut general = CanonicalRequest::from(&req, &params).unwrap();
+                let (date_time, payload_hash) = match &general.values {
+                    SignatureValues::Headers(v) => (v.date_time.clone(), v.content_sha256.to_string()),
+                    SignatureValues::QueryParams(_) => unreachable!("header signing"),
+                };
+                let (names, map) = CanonicalRequest::headers(&req, &params, &payload_hash, &date_time).unwrap();
+                general.headers = CanonicalHeaders::Map(map);
+                if let SignatureValues::Headers(v) = &mut general.values {
+                    v.signed_headers = SignedHeaders::new(names);
+                }
+                prop_assert_eq!(fast.to_string(), general.to_string());
+                prop_assert_eq!(fast.redacted().to_string(), general.redacted().to_string());
+            }
+
+            // Ordinary inputs must take the fast path, or the test above proves little.
+            #[test]
+            fn ordinary_requests_take_the_fast_path(
+                headers in proptest::collection::vec(("[a-z][a-z0-9-]{0,10}", "[ -~]{0,24}"), 0..8),
+            ) {
+                let hdrs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                let req = SignableRequest::new("GET", "https://example.amazonaws.com/p", hdrs.iter().copied(), SignableBody::Bytes(&[])).unwrap();
+                let identity = Credentials::for_tests().into();
+                let params = signing_params(&identity, SigningSettings::default());
+                prop_assert!(CanonicalRequest::fast_headers(&req, &params, None, "x", "20150830T123600Z").is_some());
+            }
+        }
     }
 }
