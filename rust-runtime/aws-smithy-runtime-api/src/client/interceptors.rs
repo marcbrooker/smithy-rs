@@ -20,6 +20,7 @@ use crate::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::config_bag::{ConfigBag, Storable, StoreReplace};
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub mod context;
@@ -714,9 +715,7 @@ impl SharedInterceptor {
         Self {
             overridden_hooks: interceptor.overridden_hooks(),
             interceptor: Arc::new(interceptor),
-            check_enabled: Some(Arc::new(|conf: &ConfigBag| {
-                conf.load::<DisableInterceptor<T>>().is_none()
-            })),
+            check_enabled: Some(Arc::new(not_disabled::<T>)),
             #[cfg(debug_assertions)]
             debug_assert_not_disabled: None,
         }
@@ -737,9 +736,7 @@ impl SharedInterceptor {
             interceptor: Arc::new(interceptor),
             check_enabled: None,
             #[cfg(debug_assertions)]
-            debug_assert_not_disabled: Some(|conf: &ConfigBag| {
-                conf.load::<DisableInterceptor<T>>().is_none()
-            }),
+            debug_assert_not_disabled: Some(not_disabled::<T>),
         }
     }
 
@@ -985,10 +982,66 @@ where
     type Storer = StoreReplace<Self>;
 }
 
+/// Set once any [`DisableInterceptor`] has been created in this process.
+///
+/// `DisableInterceptor` has private fields, so [`disable_interceptor`] is the only way to make one.
+/// While this is false, no config bag can hold one, and [`not_disabled`] can answer without
+/// looking. The `Release` store, sequenced before the value can be put into any config bag, pairs
+/// with the `Acquire` load in [`not_disabled`], so a thread that can see the value in a bag also
+/// sees the flag.
+static ANY_INTERCEPTOR_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns true if `T` has not been disabled in `conf`.
+///
+/// Until [`disable_interceptor`] has been called in this process nothing can be disabled, so the
+/// lookup, which otherwise probes every config layer for every interceptor on every hook, is skipped.
+fn not_disabled<T: Intercept + 'static>(conf: &ConfigBag) -> bool {
+    !ANY_INTERCEPTOR_DISABLED.load(Ordering::Acquire)
+        || conf.load::<DisableInterceptor<T>>().is_none()
+}
+
 /// Disable an interceptor with a given cause
 pub fn disable_interceptor<T: Intercept>(cause: &'static str) -> DisableInterceptor<T> {
+    ANY_INTERCEPTOR_DISABLED.store(true, Ordering::Release);
     DisableInterceptor {
         _t: PhantomData,
         cause,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestInterceptor;
+    impl Intercept for TestInterceptor {
+        fn name(&self) -> &'static str {
+            "TestInterceptor"
+        }
+    }
+
+    #[derive(Debug)]
+    struct OtherInterceptor;
+    impl Intercept for OtherInterceptor {
+        fn name(&self) -> &'static str {
+            "OtherInterceptor"
+        }
+    }
+
+    // The fast-path flag is process-wide, so this must hold whatever order tests run in.
+    #[test]
+    fn enabled_until_disabled() {
+        let test = SharedInterceptor::new(TestInterceptor);
+        let other = SharedInterceptor::new(OtherInterceptor);
+        let mut bag = ConfigBag::base();
+        assert!(test.enabled(&bag));
+        assert!(other.enabled(&bag));
+
+        let mut layer = aws_smithy_types::config_bag::Layer::new("disable");
+        layer.store_put(disable_interceptor::<TestInterceptor>("test"));
+        bag.push_layer(layer);
+        assert!(!test.enabled(&bag));
+        assert!(other.enabled(&bag));
     }
 }
